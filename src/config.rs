@@ -16,10 +16,37 @@ pub enum AuthMode {
     OAuth,
 }
 
+pub const MAX_GROK_ENDPOINTS: usize = 6;
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct GrokFallback {
+    pub api_url: String,
+    pub api_key: String,
+}
+
+impl GrokFallback {
+    pub fn new(api_url: impl AsRef<str>, api_key: impl Into<String>) -> Self {
+        Self {
+            api_url: normalize_v1_base(api_url.as_ref()),
+            api_key: api_key.into(),
+        }
+    }
+}
+
+impl std::fmt::Debug for GrokFallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GrokFallback")
+            .field("api_url", &self.api_url)
+            .field("api_key", &redact(Some(&self.api_key)))
+            .finish()
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     pub grok_api_url: String,
     pub grok_api_key: Option<String>,
+    pub grok_fallbacks: Vec<GrokFallback>,
     pub grok_auth_mode: AuthMode,
     pub grok_auth_file: Option<PathBuf>,
     pub grok_model: String,
@@ -65,6 +92,7 @@ impl std::fmt::Debug for Config {
         f.debug_struct("Config")
             .field("grok_api_url", &self.grok_api_url)
             .field("grok_api_key", &mask(&self.grok_api_key))
+            .field("grok_fallbacks", &self.grok_fallbacks)
             .field("grok_auth_mode", &self.grok_auth_mode)
             .field("grok_auth_file", &self.grok_auth_file)
             .field("grok_model", &self.grok_model)
@@ -101,11 +129,28 @@ impl std::fmt::Debug for Config {
 
 /// Mirror of `Config` for TOML deserialization. All fields optional so users
 /// only need to set what they care about. Field names map 1:1 to TOML keys.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum StringList {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl StringList {
+    fn into_csv(self) -> String {
+        match self {
+            Self::One(value) => value,
+            Self::Many(values) => values.join(","),
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct ConfigFile {
     grok_api_url: Option<String>,
     grok_api_key: Option<String>,
+    grok_fallbacks: Option<StringList>,
     grok_auth_mode: Option<String>,
     grok_auth_file: Option<String>,
     grok_model: Option<String>,
@@ -146,6 +191,10 @@ impl ConfigFile {
         };
         insert("GROK_SEARCH_URL", self.grok_api_url);
         insert("GROK_SEARCH_API_KEY", self.grok_api_key);
+        insert(
+            "GROK_SEARCH_FALLBACKS",
+            self.grok_fallbacks.map(StringList::into_csv),
+        );
         insert("GROK_SEARCH_AUTH_MODE", self.grok_auth_mode);
         insert("GROK_SEARCH_AUTH_FILE", self.grok_auth_file);
         insert("GROK_SEARCH_MODEL", self.grok_model);
@@ -265,6 +314,7 @@ impl Config {
         Self {
             grok_api_url: normalize_v1_base(&get(&map, "GROK_SEARCH_URL", "https://api.x.ai")),
             grok_api_key: map.get("GROK_SEARCH_API_KEY").cloned(),
+            grok_fallbacks: parse_grok_fallbacks(map.get("GROK_SEARCH_FALLBACKS")),
             grok_auth_mode,
             grok_auth_file: map
                 .get("GROK_SEARCH_AUTH_FILE")
@@ -328,9 +378,10 @@ impl Config {
 
     pub fn redacted_diagnostics(&self) -> String {
         format!(
-            "grok_api_url={} grok_api_key={} grok_auth_mode={:?} grok_auth_file={} grok_model={} web_search_enabled={} x_search_enabled={} tavily_api_key={} firecrawl_api_key={} default_extra_sources={} fallback_sources={} timeout_seconds={} github_token={}",
+            "grok_api_url={} grok_api_key={} grok_fallbacks={} grok_auth_mode={:?} grok_auth_file={} grok_model={} web_search_enabled={} x_search_enabled={} tavily_api_key={} firecrawl_api_key={} default_extra_sources={} fallback_sources={} timeout_seconds={} github_token={}",
             self.grok_api_url,
             redact(self.grok_api_key.as_deref()),
+            self.grok_fallbacks.len(),
             self.grok_auth_mode,
             self.grok_auth_file
                 .as_ref()
@@ -460,6 +511,9 @@ pub const CONFIG_TEMPLATE: &str = r#"# grok-search-rs global configuration
 # grok_api_key   = "xai-..."          # xAI / Grok key   https://x.ai/api
 # grok_auth_mode = "api_key"          # api_key | oauth
 # grok_auth_file = "C:\\Users\\you\\.config\\grok-search-rs\\auth.json"
+# grok_fallbacks = [
+#   "https://backup-gateway.example|sk-backup"
+# ]                                      # failover sites, max 5 backups (6 total)
 # tavily_api_key = "tvly-..."         # Tavily key       https://tavily.com
 #                                     # comma-separated list rotates keys round-robin
 #                                     # e.g. "tvly-a,tvly-b" (failover on 401/429/432/433)
@@ -530,6 +584,35 @@ fn merge_env_over_file(
 
 fn get(map: &HashMap<String, String>, key: &str, default: &str) -> String {
     map.get(key).cloned().unwrap_or_else(|| default.to_string())
+}
+
+fn parse_grok_fallbacks(raw: Option<&String>) -> Vec<GrokFallback> {
+    raw.map(String::as_str)
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(parse_grok_fallback)
+        .take(MAX_GROK_ENDPOINTS.saturating_sub(1))
+        .collect()
+}
+
+fn parse_grok_fallback(entry: &str) -> Option<GrokFallback> {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return None;
+    }
+    let Some((api_url, api_key)) = entry.split_once('|') else {
+        eprintln!(
+            "grok-search-rs: ignoring malformed GROK_SEARCH_FALLBACKS entry; expected url|api_key"
+        );
+        return None;
+    };
+    let api_url = api_url.trim();
+    let api_key = api_key.trim();
+    if api_url.is_empty() || api_key.is_empty() {
+        eprintln!("grok-search-rs: ignoring empty GROK_SEARCH_FALLBACKS url or api_key");
+        return None;
+    }
+    Some(GrokFallback::new(api_url, api_key))
 }
 
 pub fn normalize_v1_base(url: &str) -> String {

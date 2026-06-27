@@ -144,6 +144,7 @@ impl SearchService {
                     http.clone(),
                     config.grok_api_url.clone(),
                     credential,
+                    config.grok_fallbacks.clone(),
                     config.web_search_enabled,
                     config.x_search_enabled,
                 ))
